@@ -168,12 +168,30 @@ class QueuedSos {
   /// limit actually bounds multi-hop relay loops across restarts.
   final int hopCount;
 
+  /// Peers this SOS was already relayed to (ACK received). The local
+  /// copy is PRESERVED until the backend confirms receipt; a BLE ACK
+  /// only proves a nearby phone has it, not that rescuers do. This
+  /// list stops auto-relay spamming the same peer repeatedly while
+  /// still allowing relay to newly discovered peers.
+  final List<String> relayedPeerIds;
+
   const QueuedSos({
     required this.localId,
     required this.payload,
     required this.queuedAt,
     this.hopCount = 0,
+    this.relayedPeerIds = const [],
   });
+
+  QueuedSos copyWith({List<String>? relayedPeerIds}) {
+    return QueuedSos(
+      localId: localId,
+      payload: payload,
+      queuedAt: queuedAt,
+      hopCount: hopCount,
+      relayedPeerIds: relayedPeerIds ?? this.relayedPeerIds,
+    );
+  }
 
   Map<String, dynamic> toJson() {
     return {
@@ -181,6 +199,7 @@ class QueuedSos {
       'payload': payload.toJson(),
       'queued_at': queuedAt.toIso8601String(),
       'hop_count': hopCount,
+      'relayed_peer_ids': relayedPeerIds,
     };
   }
 
@@ -192,6 +211,9 @@ class QueuedSos {
       ),
       queuedAt: DateTime.parse(json['queued_at'] as String),
       hopCount: json['hop_count'] as int? ?? 0,
+      relayedPeerIds: (json['relayed_peer_ids'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .toList(),
     );
   }
 }

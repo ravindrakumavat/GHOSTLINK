@@ -110,7 +110,9 @@ class MainActivity : FlutterActivity() {
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
                 Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.ACCESS_FINE_LOCATION,
+                // No location permission needed on Android 12+: scan is
+                // declared neverForLocation in the manifest. Requiring it
+                // disabled all BLE if the user denied location.
             )
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -150,6 +152,15 @@ class MainActivity : FlutterActivity() {
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            // addService() is async; this is the real success signal.
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf("type" to "service_added", "status" to status),
+                )
+            }
+        }
+
         override fun onConnectionStateChange(
             device: BluetoothDevice,
             status: Int,

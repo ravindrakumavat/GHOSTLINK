@@ -66,7 +66,21 @@ class OutboxStorage {
         await _save(_outboxKey, current);
       });
 
-  /// Removes an SOS request after verified backend receipt or relay ACK.
+  /// Records that a peer ACKed this SOS. The local copy stays until
+  /// the backend confirms receipt — BLE ACK alone never deletes it.
+  Future<void> markRelayed(String localId, String peerId) =>
+      _serialized(() async {
+        final current = await _load(_outboxKey);
+        final updated = current.map((q) {
+          if (q.localId != localId || q.relayedPeerIds.contains(peerId)) {
+            return q;
+          }
+          return q.copyWith(relayedPeerIds: [...q.relayedPeerIds, peerId]);
+        }).toList();
+        await _save(_outboxKey, updated);
+      });
+
+  /// Removes an SOS request ONLY after verified backend receipt.
   Future<void> remove(String localId) => _serialized(() async {
         final current = await _load(_outboxKey);
         current.removeWhere((item) => item.localId == localId);

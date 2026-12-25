@@ -33,9 +33,11 @@ class ApiService {
       final response = await _dio.get(
         '/health',
         options: Options(
-          connectTimeout: const Duration(seconds: 3),
-          receiveTimeout: const Duration(seconds: 3),
-          sendTimeout: const Duration(seconds: 3),
+          // Long enough for Render free-tier cold start (~50s worst
+          // case is covered by the 5s poll retrying).
+          connectTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 20),
+          sendTimeout: const Duration(seconds: 20),
         ),
       );
       return response.statusCode == 200;
@@ -45,9 +47,17 @@ class ApiService {
   }
 
   /// POST /api/sos
-  Future<SosRequest> createSos(SosRequestCreate payload) async {
+  Future<SosRequest> createSos(SosRequestCreate payload,
+      {Duration? timeout}) async {
     try {
-      final response = await _dio.post('/sos', data: payload.toJson());
+      final response = await _dio.post('/sos',
+          data: payload.toJson(),
+          options: timeout == null
+              ? null
+              : Options(
+                  connectTimeout: timeout,
+                  receiveTimeout: timeout,
+                  sendTimeout: timeout));
       return SosRequest.fromJson(response.data as Map<String, dynamic>);
     } on DioException catch (error) {
       throw ApiException.fromDioException(error);

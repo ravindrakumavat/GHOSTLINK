@@ -27,6 +27,8 @@ service-account*.json
 *.sqlite
 *.sqlite3
 *.db-journal
+*.db-shm
+*.db-wal
 *.bak
 
 # IDE and operating system files

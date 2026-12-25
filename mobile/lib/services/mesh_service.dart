@@ -76,6 +76,8 @@ class MeshService {
   DateTime? _lastAutoRelayAttempt;
   StreamSubscription? _scanResultsSub;
   StreamSubscription? _bleEventSub;
+  StreamSubscription? _adapterStateSub;
+  BluetoothAdapterState _adapterState = BluetoothAdapterState.unknown;
   Timer? _stalePeerCleanupTimer;
 
   final StreamController<MeshPacket> _packetStreamController =
@@ -139,6 +141,29 @@ class MeshService {
       return;
     }
 
+    // flutter_blue_plus only learns the real adapter state once its
+    // adapterState stream is listened to; without this it stays
+    // 'unknown' and scan/connect throw 'Bluetooth must be turned on'
+    // even when Bluetooth is actually on.
+    _adapterStateSub = FlutterBluePlus.adapterState.listen((state) {
+      _adapterState = state;
+      logEvent('BLE', 'Adapter state: $state');
+      if (state == BluetoothAdapterState.off) {
+        _peerRegistry.clear();
+        _isScanning = false;
+      }
+      if (state == BluetoothAdapterState.on && _permissionsGranted) {
+        // GATT server start fails if Bluetooth was off/unknown at app
+        // launch and was never retried, leaving peers able to connect
+        // but finding no GHOSTLINK service. Restart everything on ON.
+        _startGattServer().then((ok) {
+          logEvent('GATT', 'GATT server running: $ok');
+        });
+        startAdvertising();
+        startBackgroundListenerScan();
+      }
+    });
+    await ensureBluetoothOn();
     _listenForNativePackets();
     final gattStarted = await _startGattServer();
     logEvent('AUTO', gattStarted
@@ -146,6 +171,42 @@ class MeshService {
         : 'GATT server failed to start; this phone cannot receive relays');
     await startAdvertising();
     await startBackgroundListenerScan();
+  }
+
+  /// BLE relay is impossible with Bluetooth off, and the failure was
+  /// silent apart from a console log. Prompt the user to turn it on
+  /// (Android system dialog) whenever the app starts or relays.
+  Future<bool> ensureBluetoothOn() async {
+    try {
+      // Wait for the plugin to report the real state; adapterStateNow
+      // is 'unknown' until the stream has been listened to, and the
+      // plugin throws 'Bluetooth must be turned on' for unknown too.
+      var state = _adapterState;
+      if (state == BluetoothAdapterState.unknown) {
+        state = await FlutterBluePlus.adapterState
+            .firstWhere((s) => s != BluetoothAdapterState.unknown)
+            .timeout(const Duration(seconds: 5),
+                onTimeout: () => BluetoothAdapterState.unknown);
+        _adapterState = state;
+      }
+      if (state == BluetoothAdapterState.on) return true;
+      logEvent('BLE', 'Bluetooth state=$state; requesting turn-on');
+      await FlutterBluePlus.turnOn();
+      state = await FlutterBluePlus.adapterState
+          .firstWhere((s) => s == BluetoothAdapterState.on)
+          .timeout(const Duration(seconds: 10),
+              onTimeout: () => BluetoothAdapterState.off);
+      _adapterState = state;
+      if (state == BluetoothAdapterState.on) {
+        await startAdvertising();
+        await startBackgroundListenerScan();
+        return true;
+      }
+      return false;
+    } catch (e) {
+      logEvent('ERROR', 'Bluetooth turn-on request failed: $e');
+      return false;
+    }
   }
 
   Future<bool> _requestPermissions() async {
@@ -377,13 +438,22 @@ class MeshService {
   }
 
   Future<void> autoRelayQueuedToPeers() async {
+    if (!await ensureBluetoothOn()) {
+      logEvent('AUTO-RELAY', 'Bluetooth OFF; cannot relay');
+      return;
+    }
     final queued = await _outboxStorage.loadQueue();
     if (queued.isEmpty) return;
-    final targets = _peerRegistry.values.where((p) => p.isAvailable).toList();
+    // Relay to every peer that has not ACKed yet; local copies are
+    // preserved, so spreading to more peers only helps delivery.
+    final first = queued.first;
+    final targets = _peerRegistry.values
+        .where((p) =>
+            p.isAvailable && !first.relayedPeerIds.contains(p.deviceId))
+        .toList();
     for (final peer in targets) {
       logEvent('AUTO-RELAY', 'Relaying queued SOS to peer=${peer.name}');
-      final ok = await relayPendingPacketToPeer(peer);
-      if (ok) return;
+      await relayPendingPacketToPeer(peer);
     }
   }
 
@@ -466,13 +536,29 @@ class MeshService {
     return delivered;
   }
 
+  /// flutter_blue_plus reports 16-bit UUIDs in short form ('ff01'),
+  /// not the full 128-bit string. Comparing against the full UUID
+  /// never matched, so relay always reported 'no characteristics'
+  /// even though ff01 was right there in the service list.
+  bool _uuidMatches(String uuid, String shortCode) {
+    final u = uuid.toLowerCase();
+    return u == shortCode || u == '0000$shortCode-0000-1000-8000-00805f9b34fb';
+  }
+
   Future<bool> _relayPacketToPeer(
     BlePeerNode peer,
     MeshPacket packet, {
     required bool deleteFromOutboxOnAck,
   }) async {
+    // Wait for any in-flight relay instead of aborting: auto-relay and
+    // broadcast racing each other used to silently drop one of them.
+    var waited = 0;
+    while (_transportBusy && waited < 30) {
+      await Future.delayed(const Duration(seconds: 1));
+      waited++;
+    }
     if (_transportBusy) {
-      logEvent('RELAY', 'ABORT reason=TRANSPORT_BUSY');
+      logEvent('RELAY', 'ABORT reason=TRANSPORT_BUSY_TIMEOUT');
       return false;
     }
     _transportBusy = true;
@@ -502,18 +588,29 @@ class MeshService {
         await targetDevice.requestMtu(512);
       } catch (_) {}
 
-      final services = await targetDevice.discoverServices();
+      await Future.delayed(const Duration(milliseconds: 600));
+      var services = await targetDevice.discoverServices();
+      logEvent('GATT',
+          'Services: ${services.map((s) => s.uuid.toString()).join(', ')}');
+      if (!services.any((s) => _uuidMatches(s.uuid.toString(), 'ff01'))) {
+        // Android caches GATT services per device; a peer whose server
+        // started after a previous connection can look service-less.
+        try {
+          await targetDevice.clearGattCache();
+        } catch (_) {}
+        await Future.delayed(const Duration(seconds: 1));
+        services = await targetDevice.discoverServices(); 
+        logEvent('GATT',
+            'Services retry: ${services.map((s) => s.uuid.toString()).join(', ')}');
+      }
       BluetoothCharacteristic? packetChar;
       BluetoothCharacteristic? ackChar;
       for (final service in services) {
-        if (service.uuid.toString().toLowerCase() !=
-            resqmeshServiceUuid.toLowerCase()) {
-          continue;
-        }
+        if (!_uuidMatches(service.uuid.toString(), 'ff01')) continue;
         for (final characteristic in service.characteristics) {
-          final uuid = characteristic.uuid.toString().toLowerCase();
-          if (uuid == resqmeshCharUuid.toLowerCase()) packetChar = characteristic;
-          if (uuid == resqmeshAckCharUuid.toLowerCase()) ackChar = characteristic;
+          final uuid = characteristic.uuid.toString();
+          if (_uuidMatches(uuid, 'ff02')) packetChar = characteristic;
+          if (_uuidMatches(uuid, 'ff03')) ackChar = characteristic;
         }
       }
 
@@ -546,11 +643,16 @@ class MeshService {
       logEvent('TX', 'WRITE_SUCCESS, waiting for ACK');
       updateDiagnostic(DiagnosticStage.packetWritten, true);
 
-      await ackCompleter.future.timeout(const Duration(seconds: 8));
+      await ackCompleter.future.timeout(const Duration(seconds: 20));
       logEvent('ACK', 'ACK_RECEIVED messageId=${packet.messageId}');
       if (deleteFromOutboxOnAck) {
-        await _outboxStorage.remove(packet.messageId);
-        logEvent('OUTBOX', 'REMOVED messageId=${packet.messageId}');
+        // PRESERVE the local copy: a BLE ACK means a nearby phone has
+        // the SOS, not that it reached the backend/rescuers. Deleting
+        // here lost SOSes when the receiver stayed offline. The copy
+        // is removed only after backend-confirmed sync.
+        await _outboxStorage.markRelayed(packet.messageId, peer.deviceId);
+        logEvent('OUTBOX',
+            'RELAYED to ${peer.name}; local copy preserved until backend delivery');
       } else {
         await _saveProcessedMessageId(packet.messageId);
       }
@@ -615,9 +717,21 @@ class MeshService {
       clientMessageId: incremented.messageId,
     );
 
+    // Show sender details on this device immediately; do not wait for
+    // the gateway upload, which can hang on a cold backend.
+    _receivedPackets.insert(0, incremented);
+    if (_receivedPackets.length > _maxReceivedPackets) {
+      _receivedPackets.removeRange(_maxReceivedPackets, _receivedPackets.length);
+    }
+    if (!_packetStreamController.isClosed) {
+      _packetStreamController.add(incremented);
+    }
+    updateDiagnostic(DiagnosticStage.packetReceived, true);
+
     var durable = false;
     try {
-      await _apiService.createSos(gatewayPayload);
+      await _apiService.createSos(gatewayPayload,
+          timeout: const Duration(seconds: 6));
       _deliveredCount++;
       durable = true;
       logEvent('GATEWAY', 'API_SUBMIT_SUCCESS messageId=${incremented.messageId}');
@@ -643,15 +757,10 @@ class MeshService {
     if (!durable) return;
 
     await _saveProcessedMessageId(packet.messageId);
-    _receivedPackets.insert(0, incremented);
-    if (_receivedPackets.length > _maxReceivedPackets) {
-      _receivedPackets.removeRange(_maxReceivedPackets, _receivedPackets.length);
-    }
-    if (!_packetStreamController.isClosed) {
-      _packetStreamController.add(incremented);
-    }
-    updateDiagnostic(DiagnosticStage.packetReceived, true);
     await _sendAckResponse(packet.messageId);
+    // If we queued it (offline), keep spreading it to other peers;
+    // our copy is preserved until backend delivery either way.
+    unawaited(autoRelayQueuedToPeers());
   }
 
   Future<void> _sendAckResponse(String messageId) async {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/enums.dart';
@@ -303,6 +304,26 @@ class _IncidentDetailsScreenState extends State<IncidentDetailsScreen> {
                         value: incident.longitude.toStringAsFixed(6),
                         iconColor: AppColors.accentCyan,
                       ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            final coords =
+                                '${incident.latitude.toStringAsFixed(6)}, ${incident.longitude.toStringAsFixed(6)}';
+                            await Clipboard.setData(
+                                ClipboardData(text: coords));
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                  content:
+                                      Text('GPS coordinates copied: $coords')),
+                            );
+                          },
+                          icon: const Icon(Icons.copy, size: 16),
+                          label: const Text('Copy GPS Coordinates'),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -564,12 +585,15 @@ class _IncidentDetailsScreenState extends State<IncidentDetailsScreen> {
             ),
           ),
         ),
-        Text(
-          value,
-          style: const TextStyle(
-            color: AppColors.textPrimary,
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
+        Flexible(
+          child: SelectableText(
+            value,
+            textAlign: TextAlign.end,
+            style: const TextStyle(
+              color: AppColors.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ],
@@ -609,6 +633,9 @@ class _IncidentDetailsScreenState extends State<IncidentDetailsScreen> {
   }
 
   String _formatDate(DateTime dt) {
-    return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    // Backend timestamps are UTC; convert to device local time (IST)
+    // or the displayed time is 5:30 behind reality.
+    final local = dt.toLocal();
+    return '${local.day.toString().padLeft(2, '0')}/${local.month.toString().padLeft(2, '0')}/${local.year} ${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
   }
 }
