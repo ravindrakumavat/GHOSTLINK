@@ -25,6 +25,25 @@ class ApiService {
 
   final Dio _dio;
 
+  /// GET /api/health — true only if the backend actually answers.
+  /// Used for the ONLINE/OFFLINE indicator, which must reflect real
+  /// backend reachability, not the result of the last SOS attempt.
+  Future<bool> checkHealth() async {
+    try {
+      final response = await _dio.get(
+        '/health',
+        options: Options(
+          connectTimeout: const Duration(seconds: 3),
+          receiveTimeout: const Duration(seconds: 3),
+          sendTimeout: const Duration(seconds: 3),
+        ),
+      );
+      return response.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// POST /api/sos
   Future<SosRequest> createSos(SosRequestCreate payload) async {
     try {

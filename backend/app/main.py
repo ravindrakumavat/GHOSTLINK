@@ -1,19 +1,49 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import inspect, text
 
+from app import models  # noqa: F401  (registers tables on Base.metadata)
 from app.config import API_PREFIX, APP_TITLE, APP_VERSION, APP_DESCRIPTION
 from app.database import Base, engine
 from app.routers import sos
+
+logger = logging.getLogger(__name__)
+
+
+def _migrate_sqlite_schema() -> None:
+    """Add columns introduced after a database file already exists.
+
+    create_all() never alters existing tables, so without this an older
+    resqmesh.db would fail every query that touches a new column.
+    """
+    inspector = inspect(engine)
+    if "sos_requests" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("sos_requests")}
+    with engine.begin() as conn:
+        if "client_message_id" not in columns:
+            conn.execute(
+                text("ALTER TABLE sos_requests ADD COLUMN client_message_id VARCHAR(255)")
+            )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "ix_sos_requests_client_message_id "
+                "ON sos_requests (client_message_id)"
+            )
+        )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Creates resqmesh.db and all tables automatically if they don't exist yet.
     Base.metadata.create_all(bind=engine)
+    _migrate_sqlite_schema()
     yield
 
 
@@ -29,7 +59,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    # Wildcard origins must not be combined with credentialed requests.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -73,6 +104,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=500,
         content={"error": "INTERNAL_SERVER_ERROR", "message": "An unexpected error occurred."},
@@ -84,4 +116,14 @@ app.include_router(sos.router, prefix=API_PREFIX)
 
 @app.get("/", tags=["Health"])
 def root():
+    return {"status": "ok", "service": APP_TITLE, "version": APP_VERSION}
+
+
+@app.get("/health", tags=["Health"])
+def health():
+    return {"status": "ok", "service": APP_TITLE, "version": APP_VERSION}
+
+
+@app.get(f"{API_PREFIX}/health", tags=["Health"])
+def api_health():
     return {"status": "ok", "service": APP_TITLE, "version": APP_VERSION}

@@ -105,7 +105,9 @@ class _CreateSosDialogState extends State<CreateSosDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          // Disabled while sending: popping mid-send disposed the
+          // controllers the async handler was still reading.
+          onPressed: _isSending ? null : () => Navigator.pop(context),
           child: const Text("Cancel"),
         ),
         ElevatedButton(
@@ -116,25 +118,54 @@ class _CreateSosDialogState extends State<CreateSosDialog> {
                     _isSending = true;
                   });
 
+                  // Capture form values before any await.
+                  final victimName = _victimNameController.text.trim();
+                  final victimCount =
+                      int.tryParse(_victimCountController.text.trim());
+                  if (victimCount == null ||
+                      victimCount < 1 ||
+                      victimCount > 10000) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                            "Enter a valid victim count (1-10000)."),
+                      ),
+                    );
+                    setState(() => _isSending = false);
+                    return;
+                  }
+
                   try {
                     final provider = context.read<SosProvider>();
                     final position = await LocationHelper.getCurrentLocation();
+                    if (!context.mounted) return;
+                    if (position == null) {
+                      // Never fabricate coordinates for an SOS.
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                              "Location unavailable. Enable GPS/location permission and try again."),
+                          backgroundColor: AppColors.danger,
+                        ),
+                      );
+                      return;
+                    }
                     final battery = await BatteryHelper.getBatteryPercentage();
                     final deviceId = await DeviceHelper.getDeviceId();
+                    if (!context.mounted) return;
 
                     final payload = SosRequestCreate(
-                      victimName: _victimNameController.text.trim().isEmpty
-                          ? "Anonymous Victim"
-                          : _victimNameController.text.trim(),
+                      victimName:
+                          victimName.isEmpty ? "Anonymous Victim" : victimName,
                       injuryType: _injuryType,
-                      victimCount: int.tryParse(_victimCountController.text) ?? 1,
+                      victimCount: victimCount,
                       emergencyLevel: EmergencyLevel.values.firstWhere(
                         (level) => level.apiValue == _emergencyLevel,
                         orElse: () => EmergencyLevel.high,
                       ),
                       latitude: position.latitude,
                       longitude: position.longitude,
-                      batteryPercentage: battery,
+                      batteryPercentage: battery.clamp(0, 100), 
                       deviceId: deviceId,
                     );
 

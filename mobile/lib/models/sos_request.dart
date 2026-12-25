@@ -14,6 +14,7 @@ class SosRequest {
   final double longitude;
   final int batteryPercentage;
   final String deviceId;
+  final String? clientMessageId;
   final double priorityScore;
   final PriorityLevel priorityLevel;
   final SosStatus status;
@@ -30,6 +31,7 @@ class SosRequest {
     required this.longitude,
     required this.batteryPercentage,
     required this.deviceId,
+    this.clientMessageId,
     required this.priorityScore,
     required this.priorityLevel,
     required this.status,
@@ -49,6 +51,7 @@ class SosRequest {
       longitude: (json['longitude'] as num).toDouble(),
       batteryPercentage: json['battery_percentage'] as int,
       deviceId: json['device_id'] as String,
+      clientMessageId: json['client_message_id'] as String?,
       priorityScore: (json['priority_score'] as num).toDouble(),
       priorityLevel:
           PriorityLevelX.fromApiValue(json['priority_level'] as String),
@@ -69,6 +72,7 @@ class SosRequest {
       'longitude': longitude,
       'battery_percentage': batteryPercentage,
       'device_id': deviceId,
+      'client_message_id': clientMessageId,
       'priority_score': priorityScore,
       'priority_level': priorityLevel.apiValue,
       'status': status.apiValue,
@@ -92,6 +96,11 @@ class SosRequestCreate {
   final int batteryPercentage;
   final String deviceId;
 
+  /// Idempotency key generated on the originating phone (its outbox
+  /// localId). The backend deduplicates on this, so retries and
+  /// multi-gateway relays of the same SOS create one record.
+  final String? clientMessageId;
+
   const SosRequestCreate({
     required this.victimName,
     required this.injuryType,
@@ -101,7 +110,22 @@ class SosRequestCreate {
     required this.longitude,
     required this.batteryPercentage,
     required this.deviceId,
+    this.clientMessageId,
   });
+
+  SosRequestCreate copyWith({String? clientMessageId}) {
+    return SosRequestCreate(
+      victimName: victimName,
+      injuryType: injuryType,
+      victimCount: victimCount,
+      emergencyLevel: emergencyLevel,
+      latitude: latitude,
+      longitude: longitude,
+      batteryPercentage: batteryPercentage,
+      deviceId: deviceId,
+      clientMessageId: clientMessageId ?? this.clientMessageId,
+    );
+  }
 
   factory SosRequestCreate.fromJson(Map<String, dynamic> json) {
     return SosRequestCreate(
@@ -114,6 +138,7 @@ class SosRequestCreate {
       longitude: (json['longitude'] as num).toDouble(),
       batteryPercentage: json['battery_percentage'] as int,
       deviceId: json['device_id'] as String,
+      clientMessageId: json['client_message_id'] as String?,
     );
   }
 
@@ -127,6 +152,7 @@ class SosRequestCreate {
       'longitude': longitude,
       'battery_percentage': batteryPercentage,
       'device_id': deviceId,
+      if (clientMessageId != null) 'client_message_id': clientMessageId,
     };
   }
 }
@@ -138,10 +164,15 @@ class QueuedSos {
   final SosRequestCreate payload;
   final DateTime queuedAt;
 
+  /// BLE hops this SOS has already travelled. Persisted so the hop
+  /// limit actually bounds multi-hop relay loops across restarts.
+  final int hopCount;
+
   const QueuedSos({
     required this.localId,
     required this.payload,
     required this.queuedAt,
+    this.hopCount = 0,
   });
 
   Map<String, dynamic> toJson() {
@@ -149,6 +180,7 @@ class QueuedSos {
       'local_id': localId,
       'payload': payload.toJson(),
       'queued_at': queuedAt.toIso8601String(),
+      'hop_count': hopCount,
     };
   }
 
@@ -159,6 +191,7 @@ class QueuedSos {
         json['payload'] as Map<String, dynamic>,
       ),
       queuedAt: DateTime.parse(json['queued_at'] as String),
+      hopCount: json['hop_count'] as int? ?? 0,
     );
   }
 }

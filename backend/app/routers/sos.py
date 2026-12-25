@@ -45,9 +45,18 @@ def list_sos(
     status: Optional[SosStatus] = Query(default=None),
     emergency_level: Optional[EmergencyLevel] = Query(default=None),
     sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
+    limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    return crud.list_sos_requests(db, status=status, emergency_level=emergency_level, sort=sort)
+    return crud.list_sos_requests(
+        db,
+        status=status,
+        emergency_level=emergency_level,
+        sort=sort,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(
@@ -77,7 +86,13 @@ def get_sos(uuid: str, db: Session = Depends(get_db)):
     summary="Update the status of an SOS request",
 )
 def update_status(uuid: str, payload: SosStatusUpdate, db: Session = Depends(get_db)):
-    db_obj = crud.update_sos_status(db, uuid, payload.status)
+    try:
+        db_obj = crud.update_sos_status(db, uuid, payload.status)
+    except crud.InvalidStatusTransition as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"error": "INVALID_STATUS_TRANSITION", "message": str(exc)},
+        )
     if db_obj is None:
         raise _not_found_error(uuid)
     return db_obj

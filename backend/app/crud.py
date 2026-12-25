@@ -1,6 +1,7 @@
 from typing import Optional
 
 from sqlalchemy import asc, desc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import SosRequest
@@ -9,7 +10,34 @@ from app.enums import EmergencyLevel, SosStatus
 from app.priority import compute_priority
 
 
+class InvalidStatusTransition(Exception):
+    """Raised when a status update would move an SOS backwards."""
+
+
+_STATUS_ORDER = {
+    SosStatus.PENDING: 0,
+    SosStatus.RECEIVED: 1,
+    SosStatus.ASSIGNED: 2,
+    SosStatus.RESCUED: 3,
+}
+
+
+def _get_by_client_message_id(db: Session, client_message_id: str) -> Optional[SosRequest]:
+    return (
+        db.query(SosRequest)
+        .filter(SosRequest.client_message_id == client_message_id)
+        .first()
+    )
+
+
 def create_sos_request(db: Session, payload: SosRequestCreate) -> SosRequest:
+    # Idempotency: a retry or a second gateway relaying the same SOS carries
+    # the same client_message_id and must return the existing record.
+    if payload.client_message_id:
+        existing = _get_by_client_message_id(db, payload.client_message_id)
+        if existing is not None:
+            return existing
+
     priority_score, priority_level = compute_priority(
         injury_type=payload.injury_type,
         emergency_level=payload.emergency_level,
@@ -26,18 +54,32 @@ def create_sos_request(db: Session, payload: SosRequestCreate) -> SosRequest:
         longitude=payload.longitude,
         battery_percentage=payload.battery_percentage,
         device_id=payload.device_id,
+        client_message_id=payload.client_message_id,
         priority_score=priority_score,
         priority_level=priority_level,
         status=SosStatus.PENDING,
     )
     db.add(db_obj)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Concurrent submission of the same client_message_id won the race;
+        # the unique constraint held, so return the winner's record.
+        db.rollback()
+        if payload.client_message_id:
+            existing = _get_by_client_message_id(db, payload.client_message_id)
+            if existing is not None:
+                return existing
+        raise
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(db_obj)
     return db_obj
 
 
 def get_sos_request(db: Session, uuid: str) -> Optional[SosRequest]:
-    return db.query(SosRequest).filter(SosRequest.uuid == uuid).first()
+    return db.query(SosRequest).filter(SosRequest.uuid == uuid.lower()).first()
 
 
 def list_sos_requests(
@@ -45,6 +87,8 @@ def list_sos_requests(
     status: Optional[SosStatus] = None,
     emergency_level: Optional[EmergencyLevel] = None,
     sort: str = "newest",
+    limit: int = 500,
+    offset: int = 0,
 ) -> list[SosRequest]:
     query = db.query(SosRequest)
 
@@ -53,10 +97,13 @@ def list_sos_requests(
     if emergency_level is not None:
         query = query.filter(SosRequest.emergency_level == emergency_level)
 
-    order_col = SosRequest.created_at
-    query = query.order_by(desc(order_col) if sort == "newest" else asc(order_col))
+    # Secondary sort on uuid keeps ordering deterministic for equal timestamps.
+    if sort == "newest":
+        query = query.order_by(desc(SosRequest.created_at), desc(SosRequest.uuid))
+    else:
+        query = query.order_by(asc(SosRequest.created_at), asc(SosRequest.uuid))
 
-    return query.all()
+    return query.offset(offset).limit(limit).all()
 
 
 def update_sos_status(
@@ -65,8 +112,17 @@ def update_sos_status(
     db_obj = get_sos_request(db, uuid)
     if db_obj is None:
         return None
+    # Forward-only lifecycle; same-status updates are idempotent no-ops.
+    if _STATUS_ORDER[new_status] < _STATUS_ORDER[db_obj.status]:
+        raise InvalidStatusTransition(
+            f"Cannot move SOS from {db_obj.status.value} back to {new_status.value}."
+        )
     db_obj.status = new_status
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(db_obj)
     return db_obj
 
@@ -76,5 +132,9 @@ def delete_sos_request(db: Session, uuid: str) -> bool:
     if db_obj is None:
         return False
     db.delete(db_obj)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return True

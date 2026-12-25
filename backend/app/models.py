@@ -1,5 +1,6 @@
 import uuid as uuid_lib
 from datetime import datetime, timezone
+from typing import Optional
 
 from sqlalchemy import String, Integer, Float, DateTime, Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column
@@ -34,6 +35,12 @@ class SosRequest(Base):
     longitude: Mapped[float] = mapped_column(Float, nullable=False)
     battery_percentage: Mapped[int] = mapped_column(Integer, nullable=False)
     device_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Idempotency key from the originating phone's outbox. Unique so retries
+    # and multi-gateway relays cannot create duplicate SOS records. Nullable
+    # for records created before this column existed / clients that omit it.
+    client_message_id: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, unique=True, index=True
+    )
 
     priority_score: Mapped[float] = mapped_column(Float, nullable=False)
     priority_level: Mapped[PriorityLevel] = mapped_column(

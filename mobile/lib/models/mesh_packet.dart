@@ -114,21 +114,30 @@ class MeshPacket {
   /// [..] deviceIdLen
   /// [..] deviceId
   Uint8List toCompactBytes() {
-    final nameBytes = utf8.encode(payload.victimName);
-    final devBytes = utf8.encode(originDeviceId);
-    final msgBytes = utf8.encode(messageId);
+    // Length prefixes are single bytes; truncate over-long strings
+    // instead of throwing during relay.
+    List<int> capped(String value) {
+      final encoded = utf8.encode(value);
+      return encoded.length <= 255 ? encoded : encoded.sublist(0, 255);
+    }
+
+    final nameBytes = capped(payload.victimName);
+    final devBytes = capped(originDeviceId);
+    final msgBytes = capped(messageId);
 
     final totalLen = 34 + nameBytes.length + 1 + devBytes.length + 1 + msgBytes.length;
     final buffer = ByteData(totalLen);
 
     buffer.setUint8(0, 0x52); // 'R'
     buffer.setUint8(1, 1); // v1
-    buffer.setUint8(2, hopCount);
-    buffer.setUint8(3, maxHops);
+    // Single-byte fields must be clamped: setUint8 throws above 255,
+    // which would crash relay for large victim counts / bad battery.
+    buffer.setUint8(2, hopCount.clamp(0, 255));
+    buffer.setUint8(3, maxHops.clamp(0, 255));
     buffer.setUint8(4, payload.injuryType.index);
     buffer.setUint8(5, payload.emergencyLevel.index);
-    buffer.setUint8(6, payload.victimCount);
-    buffer.setUint8(7, payload.batteryPercentage);
+    buffer.setUint8(6, payload.victimCount.clamp(0, 255));
+    buffer.setUint8(7, payload.batteryPercentage.clamp(0, 100));
     buffer.setFloat64(8, payload.latitude);
     buffer.setFloat64(16, payload.longitude);
     buffer.setInt64(24, createdAt.millisecondsSinceEpoch);
@@ -153,6 +162,9 @@ class MeshPacket {
   }
 
   factory MeshPacket.fromCompactBytes(List<int> bytes) {
+    if (bytes.length < 34) {
+      throw const FormatException('Compact packet too short');
+    }
     final byteData = ByteData.sublistView(Uint8List.fromList(bytes));
 
     final hopCount = byteData.getUint8(2);
@@ -168,11 +180,20 @@ class MeshPacket {
 
     final nameLen = byteData.getUint8(32);
     int offset = 33;
+    if (offset + nameLen > bytes.length) {
+      throw const FormatException('Compact packet name overruns buffer');
+    }
     final nameBytes = bytes.sublist(offset, offset + nameLen);
     final victimName = utf8.decode(nameBytes);
     offset += nameLen;
 
+    if (offset >= bytes.length) {
+      throw const FormatException('Compact packet missing device id');
+    }
     final devLen = byteData.getUint8(offset++);
+    if (offset + devLen > bytes.length) {
+      throw const FormatException('Compact packet device id overruns buffer');
+    }
     final devBytes = bytes.sublist(offset, offset + devLen);
     final deviceId = utf8.decode(devBytes);
     offset += devLen;
@@ -203,6 +224,8 @@ class MeshPacket {
         longitude: lng,
         batteryPercentage: battery,
         deviceId: deviceId,
+        // The packet messageId is the idempotency key end to end.
+        clientMessageId: messageId,
       ),
     );
   }

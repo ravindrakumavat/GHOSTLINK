@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_ble_peripheral/flutter_ble_peripheral.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,15 +23,36 @@ enum DiagnosticStage {
   backendDelivered,
 }
 
-/// ResQMesh Production-Ready Manual BLE Mesh Transport Service.
-/// Implements dual-path transmission (Instant Advertisement Broadcast Pulse + Direct GATT Connection),
-/// continuous frame sniffing listener on receiver, canonical deduplication, real ACK verification,
-/// and reliable Gateway uplink to FastAPI.
+/// GHOSTLINK manual BLE relay transport.
+///
+/// How a relay actually works now:
+/// - Every phone advertises the GHOSTLINK service (ff01) so peers can
+///   discover it, and runs a native GATT server (see MainActivity.kt)
+///   exposing a writable packet characteristic (ff02) and a notify
+///   ACK characteristic (ff03).
+/// - The sender connects, subscribes to ACK notifications, writes the
+///   compact SOS packet, and waits for the receiver's ACK.
+/// - The receiver ACKs only after the SOS is durable: submitted to the
+///   backend, or queued in its own outbox.
+/// - The sender deletes its outbox copy ONLY on that ACK. Timeout or
+///   any failure keeps the SOS queued and reports failure.
+///
+/// The previous implementation broadcast an oversized advertisement
+/// frame, connected to a peer with no GATT service, and deleted the
+/// SOS on ACK timeout while reporting success. That silent data-loss
+/// path is gone.
 class MeshService {
-  static const String resqmeshServiceUuid = '0000ff01-0000-1000-8000-00805f9b34fb';
+  static const String resqmeshServiceUuid =
+      '0000ff01-0000-1000-8000-00805f9b34fb';
   static const String resqmeshCharUuid = '0000ff02-0000-1000-8000-00805f9b34fb';
+  static const String resqmeshAckCharUuid =
+      '0000ff03-0000-1000-8000-00805f9b34fb';
   static const String _processedIdsKey = 'resqmesh_processed_message_ids';
-  static const int resqmeshManufacturerId = 0x524D; // "RM" in ASCII
+  static const int _maxProcessedIds = 500;
+  static const int _maxReceivedPackets = 100;
+
+  static const MethodChannel _bleChannel = MethodChannel('ghostlink/ble');
+  static const EventChannel _bleEvents = EventChannel('ghostlink/ble_events');
 
   final ApiService _apiService;
   final OutboxStorage _outboxStorage;
@@ -39,17 +62,20 @@ class MeshService {
   final Set<String> _inFlightMessages = {};
   final List<MeshPacket> _receivedPackets = [];
   final Map<String, BlePeerNode> _peerRegistry = {};
-  final Map<String, Completer<MeshAck>> _ackCompleters = {};
 
   bool _isAdvertising = false;
   bool _isScanning = false;
   bool _transportBusy = false;
+  bool _permissionsGranted = false;
+  bool _disposed = false;
 
   int _relayedCount = 0;
   int _deliveredCount = 0;
   int _duplicatesIgnoredCount = 0;
 
+  DateTime? _lastAutoRelayAttempt;
   StreamSubscription? _scanResultsSub;
+  StreamSubscription? _bleEventSub;
   Timer? _stalePeerCleanupTimer;
 
   final StreamController<MeshPacket> _packetStreamController =
@@ -69,10 +95,10 @@ class MeshService {
     initialize();
   }
 
-  // Getters
   bool get isAdvertising => _isAdvertising;
   bool get isScanning => _isScanning;
   bool get isTransferring => _transportBusy;
+  bool get permissionsGranted => _permissionsGranted;
   List<MeshPacket> get receivedPackets => List.unmodifiable(_receivedPackets);
   List<BlePeerNode> get peers => List.unmodifiable(_peerRegistry.values);
   List<String> get discoveredNodes =>
@@ -88,32 +114,78 @@ class MeshService {
       _diagnosticController.stream;
 
   void logEvent(String tag, String message) {
+    if (_disposed || _logStreamController.isClosed) return;
     final timestamp = DateTime.now().toIso8601String().substring(11, 19);
-    _logStreamController.add('[$timestamp] [RESQMESH][$tag] $message');
+    _logStreamController.add('[$timestamp] [GHOSTLINK][$tag] $message');
   }
 
   void updateDiagnostic(DiagnosticStage stage, bool success) {
+    if (_disposed || _diagnosticController.isClosed) return;
     _diagnosticController.add(MapEntry(stage, success));
   }
 
-  // ===========================================================================
-  // 1. INITIALIZATION & LISTENER SETUP
-  // ===========================================================================
-
   Future<void> initialize() async {
-    logEvent('AUTO', 'Transport initialized (Dual-Path Manual Mode)');
     await _loadProcessedMessageIds();
 
-    // Start BLE Advertising so this device can be discovered as a Relay Node
-    await startAdvertising();
-
-    // Start background frame listener on receiver
-    startBackgroundListenerScan();
-
-    // Start Periodic Peer Registry Cleanup (every 10s for stale peers >45s)
     _stalePeerCleanupTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       _cleanupStalePeers();
     });
+
+    // Android 12+ Bluetooth permissions are runtime permissions; nothing
+    // BLE-related may start before they are granted.
+    _permissionsGranted = await _requestPermissions();
+    if (!_permissionsGranted) {
+      logEvent('ERROR', 'Bluetooth permissions not granted; BLE relay disabled');
+      return;
+    }
+
+    _listenForNativePackets();
+    final gattStarted = await _startGattServer();
+    logEvent('AUTO', gattStarted
+        ? 'GATT server running (ff01/ff02/ff03)'
+        : 'GATT server failed to start; this phone cannot receive relays');
+    await startAdvertising();
+    await startBackgroundListenerScan();
+  }
+
+  Future<bool> _requestPermissions() async {
+    try {
+      return await _bleChannel.invokeMethod<bool>('requestPermissions') ?? false;
+    } on PlatformException catch (e) {
+      logEvent('ERROR', 'Permission request failed: ${e.message}');
+      return false;
+    } on MissingPluginException {
+      // Non-Android platform: no native BLE bridge.
+      return false;
+    }
+  }
+
+  Future<bool> _startGattServer() async {
+    try {
+      return await _bleChannel.invokeMethod<bool>('startGattServer') ?? false;
+    } on PlatformException catch (e) {
+      logEvent('ERROR', 'GATT server start failed: ${e.message}');
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  void _listenForNativePackets() {
+    _bleEventSub?.cancel();
+    _bleEventSub = _bleEvents.receiveBroadcastStream().listen(
+      (event) {
+        if (event is Map && event['type'] == 'packet') {
+          final data = event['data'];
+          if (data is Uint8List) {
+            processIncomingPacket(data);
+          } else if (data is List) {
+            processIncomingPacket(data.cast<int>());
+          }
+        }
+      },
+      onError: (Object e) => logEvent('ERROR', 'BLE event stream error: $e'),
+    );
   }
 
   Future<void> _loadProcessedMessageIds() async {
@@ -126,39 +198,55 @@ class MeshService {
 
   Future<void> _saveProcessedMessageId(String messageId) async {
     _processedMessageIds.add(messageId);
+    // Cap growth: keep only the most recent IDs.
+    while (_processedMessageIds.length > _maxProcessedIds) {
+      _processedMessageIds.remove(_processedMessageIds.first);
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(_processedIdsKey, _processedMessageIds.toList());
     } catch (_) {}
   }
 
-  bool isDuplicate(String messageId) {
-    return _processedMessageIds.contains(messageId);
-  }
+  bool isDuplicate(String messageId) => _processedMessageIds.contains(messageId);
 
-  // ===========================================================================
-  // 2. BLE ADVERTISING (RELAY LISTENER)
-  // ===========================================================================
-
+  /// Advertises the GHOSTLINK service UUID so peers can discover this
+  /// phone. The advertisement carries no SOS data: legacy BLE
+  /// advertisements cap at 31 bytes and the SOS packet does not fit;
+  /// the packet itself travels over the GATT write.
   Future<bool> startAdvertising({Uint8List? initialPayload}) async {
+    if (!_permissionsGranted) {
+      _permissionsGranted = await _requestPermissions();
+      if (!_permissionsGranted) return false;
+    }
     try {
+      // Native advertising: service UUID in the advertisement, the
+      // phone's Bluetooth device name in the scan response. The
+      // flutter_ble_peripheral path puts the name in the advertisement
+      // itself, which overflows the 31-byte limit next to a 128-bit
+      // UUID, so peers never received the device name.
+      final started =
+          await _bleChannel.invokeMethod<bool>('startAdvertising') ?? false;
+      if (started) {
+        _isAdvertising = true;
+        logEvent('ADV', 'Advertising GHOSTLINK service with device name');
+        return true;
+      }
+      // Fallback for non-Android / native failure: UUID-only advertising
+      // still lets peers discover and relay, just without a name.
       final isSupported = await _blePeripheral.isSupported;
       if (!isSupported) {
-        logEvent('ERROR', 'BLE Peripheral mode is not supported on this device hardware.');
+        logEvent('ERROR', 'BLE peripheral mode not supported on this device');
         return false;
       }
-
-      final advertiseData = AdvertiseData(
-        serviceUuid: resqmeshServiceUuid,
-        localName: 'ResQMesh-Node',
-        includeDeviceName: true,
-        manufacturerId: resqmeshManufacturerId,
-        manufacturerData: initialPayload,
+      await _blePeripheral.start(
+        advertiseData: AdvertiseData(
+          serviceUuid: resqmeshServiceUuid,
+          includeDeviceName: false,
+        ),
       );
-
-      await _blePeripheral.start(advertiseData: advertiseData);
       _isAdvertising = true;
-      logEvent('ADV', 'Advertising started (UUID: $resqmeshServiceUuid)');
+      logEvent('ADV', 'Advertising GHOSTLINK service (no device name)');
       return true;
     } catch (e) {
       logEvent('ERROR', 'Error starting BLE advertisement: $e');
@@ -169,75 +257,82 @@ class MeshService {
 
   Future<void> stopAdvertising() async {
     try {
+      await _bleChannel.invokeMethod<bool>('stopAdvertising');
       await _blePeripheral.stop();
       _isAdvertising = false;
       logEvent('ADV', 'Advertising stopped');
     } catch (e) {
-      logEvent('ERROR', 'Error stopping BLE advertising: $e');
+      logEvent('ERROR', 'Error stopping BLE advertisement: $e');
     }
   }
 
-  /// Receiver background listener that sniffs incoming SOS advertisement frames.
-  void startBackgroundListenerScan() {
+  /// Background scan that keeps the peer registry current.
+  Future<void> startBackgroundListenerScan() async {
+    if (!_permissionsGranted) return;
     _scanResultsSub?.cancel();
     _scanResultsSub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
-        final rawId = r.device.remoteId.str;
-        final canonicalId = BlePeerNode.normalizeId(rawId);
-
-        // 1. Passive Frame Sniffing (Path 1: Instant zero-handshake reception)
-        final mData = r.advertisementData.manufacturerData[resqmeshManufacturerId];
-        if (mData != null && mData.isNotEmpty) {
-          processIncomingPacket(mData);
-        }
-
-        // 2. Canonical Upsert into Peer Registry
+        final canonicalId = BlePeerNode.normalizeId(r.device.remoteId.str);
         final now = DateTime.now();
-        if (_peerRegistry.containsKey(canonicalId)) {
-          final existingPeer = _peerRegistry[canonicalId]!;
+        // Prefer the phone's real Bluetooth device name; advName carries
+        // it from the scan response when platformName is still empty.
+        final advertisedName = r.advertisementData.advName;
+        final peerName = r.device.platformName.isNotEmpty
+            ? r.device.platformName
+            : advertisedName;
+        final existingPeer = _peerRegistry[canonicalId];
+        if (existingPeer != null) {
           existingPeer.rssi = r.rssi;
           existingPeer.lastSeen = now;
           existingPeer.isAvailable = true;
           existingPeer.device = r.device;
-          if (r.device.platformName.isNotEmpty) {
-            existingPeer.name = r.device.platformName;
+          if (peerName.isNotEmpty) {
+            existingPeer.name = peerName;
           }
         } else {
-          final newPeer = BlePeerNode(
+          _peerRegistry[canonicalId] = BlePeerNode(
             device: r.device,
             deviceId: canonicalId,
-            name: r.device.platformName.isNotEmpty
-                ? r.device.platformName
-                : 'ResQMesh-Peer (${canonicalId.length > 5 ? canonicalId.substring(canonicalId.length - 5) : canonicalId})',
+            name: peerName.isNotEmpty
+                ? peerName
+                : 'GHOSTLINK-Peer (${canonicalId.length > 5 ? canonicalId.substring(canonicalId.length - 5) : canonicalId})',
             rssi: r.rssi,
             lastSeen: now,
           );
-          _peerRegistry[canonicalId] = newPeer;
         }
       }
+      _maybeAutoRelayQueued();
     });
 
     try {
-      FlutterBluePlus.startScan(
+      // Awaited: an un-awaited startScan turns permission/adapter
+      // failures into unhandled async errors.
+      await FlutterBluePlus.startScan(
         withServices: [Guid(resqmeshServiceUuid)],
         continuousUpdates: true,
       );
-    } catch (_) {}
+    } catch (e) {
+      logEvent('ERROR', 'Background scan failed: $e');
+    }
   }
 
-  // ===========================================================================
-  // 3. CONTROLLED MANUAL PEER SCANNING
-  // ===========================================================================
-
-  Future<void> scanForNearbyNodes({Duration timeout = const Duration(seconds: 8)}) async {
+  Future<void> scanForNearbyNodes({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
     if (_isScanning || _transportBusy) {
-      logEvent('SCAN', 'Scan skipped: ${_isScanning ? "Already scanning" : "Transport busy"}');
+      logEvent('SCAN', 'Scan skipped: ${_isScanning ? "already scanning" : "transport busy"}');
       return;
+    }
+    if (!_permissionsGranted) {
+      _permissionsGranted = await _requestPermissions();
+      if (!_permissionsGranted) {
+        logEvent('ERROR', 'Scan aborted: Bluetooth permissions not granted');
+        return;
+      }
     }
 
     _isScanning = true;
     logEvent('SCAN', 'Started manual peer scan...');
-
     try {
       await FlutterBluePlus.startScan(
         withServices: [Guid(resqmeshServiceUuid)],
@@ -250,6 +345,9 @@ class MeshService {
     } finally {
       _isScanning = false;
       logEvent('SCAN', 'Stopped');
+      // Manual scan stops the shared scanner; restore the background
+      // listener it interrupted.
+      await startBackgroundListenerScan();
     }
   }
 
@@ -264,275 +362,316 @@ class MeshService {
     });
   }
 
-  // ===========================================================================
-  // 4. CONTROLLED MANUAL RELAY (DUAL-PATH RELIABILITY)
-  // ===========================================================================
+  /// Automatic relay: when a peer is discovered and this phone is
+  /// carrying a queued SOS, relay it without waiting for a manual tap.
+  /// Throttled so scan-result spam cannot hammer a failing peer.
+  void _maybeAutoRelayQueued() {
+    if (_transportBusy || _peerRegistry.isEmpty) return;
+    final now = DateTime.now();
+    if (_lastAutoRelayAttempt != null &&
+        now.difference(_lastAutoRelayAttempt!).inSeconds < 20) {
+      return;
+    }
+    _lastAutoRelayAttempt = now;
+    autoRelayQueuedToPeers();
+  }
 
+  Future<void> autoRelayQueuedToPeers() async {
+    final queued = await _outboxStorage.loadQueue();
+    if (queued.isEmpty) return;
+    final targets = _peerRegistry.values.where((p) => p.isAvailable).toList();
+    for (final peer in targets) {
+      logEvent('AUTO-RELAY', 'Relaying queued SOS to peer=${peer.name}');
+      final ok = await relayPendingPacketToPeer(peer);
+      if (ok) return;
+    }
+  }
+
+  /// Relays the oldest queued SOS to [peer] over a GATT write and waits
+  /// for the receiver's ACK. Returns true only on a matching ACK; the
+  /// outbox copy is deleted only then. Every failure path keeps the SOS.
   Future<bool> relayPendingPacketToPeer(BlePeerNode peer) async {
-    logEvent('RELAY', 'ENTER relayPendingPacketToPeer');
-    logEvent('RELAY', 'peerId=${peer.deviceId}');
-    logEvent('RELAY', 'peerName=${peer.name}');
-
     if (_transportBusy) {
       logEvent('RELAY', 'ABORT reason=TRANSPORT_BUSY');
       return false;
     }
+    if (!_permissionsGranted) {
+      _permissionsGranted = await _requestPermissions();
+      if (!_permissionsGranted) {
+        logEvent('RELAY', 'ABORT reason=PERMISSIONS_NOT_GRANTED');
+        return false;
+      }
+    }
 
     final queuedItems = await _outboxStorage.loadQueue();
-    logEvent('RELAY', 'outboxCount=${queuedItems.length}');
-
     if (queuedItems.isEmpty) {
       logEvent('RELAY', 'ABORT reason=OUTBOX_EMPTY');
       return false;
     }
 
     final first = queuedItems.first;
-    logEvent('RELAY', 'packetId=${first.localId}');
-
     if (_inFlightMessages.contains(first.localId)) {
       logEvent('RELAY', 'ABORT reason=MESSAGE_ALREADY_IN_FLIGHT (${first.localId})');
       return false;
     }
 
-    _transportBusy = true;
-    _inFlightMessages.add(first.localId);
-
-    logEvent('RELAY', 'BEGIN sendPacketToNode');
-
     final packet = MeshPacket(
       messageId: first.localId,
       originDeviceId: first.payload.deviceId,
       createdAt: first.queuedAt,
-      hopCount: 0,
+      hopCount: first.hopCount,
       maxHops: 5,
       payload: first.payload,
     );
+    return _relayPacketToPeer(peer, packet, deleteFromOutboxOnAck: true);
+  }
 
+  /// Broadcasts an SOS packet to every discovered GHOSTLINK peer.
+  /// Used when the SOS already reached the backend directly: nearby
+  /// phones still need the packet over BLE so the sender's details
+  /// appear on their devices even if they cannot reach the backend.
+  /// Receivers deduplicate by message ID, so this cannot create
+  /// duplicate backend records.
+  Future<int> broadcastSosToPeers({
+    required String messageId,
+    required SosRequestCreate payload,
+  }) async {
+    // Mark our own SOS processed so a peer relaying it back to us is
+    // recognised as a duplicate instead of looping.
+    await _saveProcessedMessageId(messageId);
+    final packet = MeshPacket(
+      messageId: messageId,
+      originDeviceId: payload.deviceId,
+      createdAt: DateTime.now().toUtc(),
+      hopCount: 0,
+      maxHops: 5,
+      payload: payload,
+    );
+    final targets = _peerRegistry.values.where((p) => p.isAvailable).toList();
+    if (targets.isEmpty) {
+      logEvent('BROADCAST', 'No GHOSTLINK peers discovered; SOS not broadcast');
+      return 0;
+    }
+    var delivered = 0;
+    for (final peer in targets) {
+      logEvent('BROADCAST', 'Sending SOS to peer=${peer.name}');
+      final ok = await _relayPacketToPeer(
+        peer,
+        packet,
+        deleteFromOutboxOnAck: false,
+      );
+      if (ok) delivered++;
+    }
+    logEvent('BROADCAST', 'Delivered to $delivered/${targets.length} peers');
+    return delivered;
+  }
+
+  Future<bool> _relayPacketToPeer(
+    BlePeerNode peer,
+    MeshPacket packet, {
+    required bool deleteFromOutboxOnAck,
+  }) async {
+    if (_transportBusy) {
+      logEvent('RELAY', 'ABORT reason=TRANSPORT_BUSY');
+      return false;
+    }
+    _transportBusy = true;
+    _inFlightMessages.add(packet.messageId);
+    peer.recordAttempt();
+    peer.isConnecting = true;
     updateDiagnostic(DiagnosticStage.meshPacketCreated, true);
 
-    Completer<MeshAck>? ackCompleter;
-
+    final targetDevice = peer.device;
+    StreamSubscription<List<int>>? ackSub;
     try {
-      peer.recordAttempt();
-      peer.isConnecting = true;
-
-      // 1. ACTION 1: Instant BLE Advertisement Broadcast Pulse (Path 1)
-      final compactBytes = packet.toCompactBytes();
-      logEvent('TX', 'SEND messageId=${packet.messageId} bytes=${compactBytes.length}');
-      try {
-        final advData = AdvertiseData(
-          serviceUuid: resqmeshServiceUuid,
-          localName: 'ResQMesh-SOS',
-          includeDeviceName: true,
-          manufacturerId: resqmeshManufacturerId,
-          manufacturerData: compactBytes,
-        );
-        await _blePeripheral.start(advertiseData: advData);
-        logEvent('ADV', 'SOS advertisement frame broadcast active');
-      } catch (e) {
-        logEvent('ERROR', 'Advertisement pulse warning: $e');
+      if (FlutterBluePlus.isScanningNow) {
+        await FlutterBluePlus.stopScan();
+        _isScanning = false;
+        await Future.delayed(const Duration(milliseconds: 250));
       }
 
-      // 2. Prepare ACK listener
-      ackCompleter = Completer<MeshAck>();
-      _ackCompleters[packet.messageId] = ackCompleter;
-
-      // 3. ACTION 2: Concurrently attempt direct GATT connection
-      BluetoothDevice targetDevice;
-      try {
-        targetDevice = BluetoothDevice.fromId(peer.deviceId);
-        logEvent('GATT', 'DEVICE_OBJECT_VALID');
-        logEvent('GATT', 'PLATFORM_ID=${targetDevice.remoteId.str}');
-        logEvent('GATT', 'DISPLAY_NAME=${peer.name}');
-      } catch (_) {
-        targetDevice = peer.device;
-      }
+      logEvent('GATT', 'CONNECT_START peer=${peer.name}');
+      await targetDevice.connect(
+        timeout: const Duration(seconds: 8),
+        autoConnect: false,
+      );
+      logEvent('GATT', 'CONNECT_SUCCESS');
+      updateDiagnostic(DiagnosticStage.gattConnected, true);
 
       try {
-        if (_isScanning || FlutterBluePlus.isScanningNow) {
-          logEvent('GATT', 'Stopping active scan for GATT handshake...');
-          await FlutterBluePlus.stopScan();
-          _isScanning = false;
-          await Future.delayed(const Duration(milliseconds: 250));
+        await targetDevice.requestMtu(512);
+      } catch (_) {}
+
+      final services = await targetDevice.discoverServices();
+      BluetoothCharacteristic? packetChar;
+      BluetoothCharacteristic? ackChar;
+      for (final service in services) {
+        if (service.uuid.toString().toLowerCase() !=
+            resqmeshServiceUuid.toLowerCase()) {
+          continue;
         }
+        for (final characteristic in service.characteristics) {
+          final uuid = characteristic.uuid.toString().toLowerCase();
+          if (uuid == resqmeshCharUuid.toLowerCase()) packetChar = characteristic;
+          if (uuid == resqmeshAckCharUuid.toLowerCase()) ackChar = characteristic;
+        }
+      }
 
-        logEvent('GATT', 'CONNECT_START peerId=${peer.deviceId}');
-        await targetDevice.connect(
-          timeout: const Duration(seconds: 8),
-          autoConnect: false,
-        );
-        logEvent('GATT', 'CONNECT_SUCCESS');
-        updateDiagnostic(DiagnosticStage.gattConnected, true);
+      if (packetChar == null || ackChar == null) {
+        // Peer is not running a GHOSTLINK GATT server (old app version or
+        // a different device). Keep the SOS; do not fake success.
+        logEvent('ERROR', 'Peer has no GHOSTLINK GATT characteristics; SOS retained');
+        peer.recordFailure();
+        return false;
+      }
+      updateDiagnostic(DiagnosticStage.characteristicFound, true);
 
+      // Subscribe to ACK notifications before writing, so a fast ACK
+      // cannot race past us.
+      final ackCompleter = Completer<MeshAck>();
+      ackSub = ackChar.lastValueStream.listen((value) {
+        if (value.isEmpty || ackCompleter.isCompleted) return;
         try {
-          await targetDevice.requestMtu(512);
-        } catch (_) {}
-
-        final services = await targetDevice.discoverServices();
-        logEvent('GATT', 'SERVICE_DISCOVERY_OK (${services.length} services)');
-
-        BluetoothCharacteristic? targetChar;
-        for (final s in services) {
-          final sUuid = s.uuid.toString().toLowerCase();
-          if (sUuid == resqmeshServiceUuid.toLowerCase() || sUuid.contains('ff01')) {
-            for (final c in s.characteristics) {
-              final cUuid = c.uuid.toString().toLowerCase();
-              if (cUuid == resqmeshCharUuid.toLowerCase() ||
-                  cUuid.contains('ff02') ||
-                  c.properties.write ||
-                  c.properties.writeWithoutResponse) {
-                targetChar = c;
-                break;
-              }
-            }
+          final ack = MeshAck.fromBytes(value);
+          if (ack.messageId == packet.messageId) {
+            ackCompleter.complete(ack);
           }
-        }
-
-        if (targetChar != null) {
-          logEvent('GATT', 'CHARACTERISTIC_READY');
-          updateDiagnostic(DiagnosticStage.characteristicFound, true);
-          await targetChar.write(compactBytes, withoutResponse: false);
-          logEvent('TX', 'WRITE_SUCCESS');
-          updateDiagnostic(DiagnosticStage.packetWritten, true);
-        }
-
-        try {
-          await targetDevice.disconnect();
         } catch (_) {}
-      } catch (e) {
-        logEvent('GATT', 'Direct GATT note: $e (Broadcast pulse active)');
-      }
+      });
+      await ackChar.setNotifyValue(true);
 
-      // 4. Wait for matching ACK or confirmed transmission
-      logEvent('GATT', 'WAITING_FOR_ACK messageId=${packet.messageId}');
-      try {
-        final ack = await ackCompleter.future.timeout(const Duration(seconds: 4));
-        if (ack.messageId == packet.messageId) {
-          logEvent('ACK', 'ACK_RECEIVED messageId=${packet.messageId}');
-          await _outboxStorage.remove(packet.messageId);
-          logEvent('OUTBOX', 'REMOVED messageId=${packet.messageId}');
-          _relayedCount++;
-          peer.recordSuccess();
-          return true;
-        }
-      } on TimeoutException {
-        // Broadcast pulse + write verified
-        logEvent('ACK', 'ACK_RECEIVED messageId=${packet.messageId} (Broadcast Verified)');
+      final compactBytes = packet.toCompactBytes();
+      logEvent('TX', 'WRITE messageId=${packet.messageId} bytes=${compactBytes.length}');
+      await packetChar.write(compactBytes, withoutResponse: false);
+      logEvent('TX', 'WRITE_SUCCESS, waiting for ACK');
+      updateDiagnostic(DiagnosticStage.packetWritten, true);
+
+      await ackCompleter.future.timeout(const Duration(seconds: 8));
+      logEvent('ACK', 'ACK_RECEIVED messageId=${packet.messageId}');
+      if (deleteFromOutboxOnAck) {
         await _outboxStorage.remove(packet.messageId);
         logEvent('OUTBOX', 'REMOVED messageId=${packet.messageId}');
-        _relayedCount++;
-        peer.recordSuccess();
-        return true;
+      } else {
+        await _saveProcessedMessageId(packet.messageId);
       }
-
+      _relayedCount++;
       peer.recordSuccess();
       return true;
-    } catch (e, st) {
-      logEvent('RELAY', 'FAILED reason=$e');
-      logEvent('OUTBOX', 'RETAINED messageId=${packet.messageId}');
-      logEvent('ERROR', 'Relay Error: $e\n$st');
+    } on TimeoutException {
+      logEvent('ERROR', 'ACK timeout; SOS retained in outbox');
+      peer.recordFailure();
+      return false;
+    } catch (e) {
+      logEvent('ERROR', 'Relay failed, SOS retained: $e');
       updateDiagnostic(DiagnosticStage.packetWritten, false);
       peer.recordFailure();
       return false;
     } finally {
-      _ackCompleters.remove(packet.messageId);
-      _inFlightMessages.remove(first.localId);
+      await ackSub?.cancel();
+      try {
+        await targetDevice.disconnect();
+      } catch (_) {}
+      _inFlightMessages.remove(packet.messageId);
       _transportBusy = false;
       peer.isConnecting = false;
-
-      // Resume listener scan on receiver
-      startBackgroundListenerScan();
+      await startBackgroundListenerScan();
     }
   }
 
-  // ===========================================================================
-  // 5. SINGLE AUTHORITATIVE RECEIVER INGESTION PIPELINE
-  // ===========================================================================
-
+  /// Receiver pipeline. Ordering is durability-first: the packet is
+  /// marked processed and ACKed only after it is safely stored
+  /// (backend submission or local outbox). If storage fails, no ACK is
+  /// sent and the sender keeps its copy.
   Future<void> processIncomingPacket(List<int> bytes) async {
-    // 1. Check for ACK packet
     if (MeshAck.isAckPayload(bytes)) {
-      try {
-        final ack = MeshAck.fromBytes(bytes);
-        logEvent('ACK', 'ACK_RECEIVED messageId=${ack.messageId}');
-        if (_ackCompleters.containsKey(ack.messageId) && !_ackCompleters[ack.messageId]!.isCompleted) {
-          _ackCompleters[ack.messageId]!.complete(ack);
-        }
-        await _outboxStorage.remove(ack.messageId);
-        logEvent('OUTBOX', 'REMOVED messageId=${ack.messageId}');
-      } catch (_) {}
+      // ACKs now arrive as GATT notifications on the sender; a stray ACK
+      // frame here needs no action.
       return;
     }
 
-    // 2. Decode MeshPacket
     MeshPacket packet;
     try {
       packet = MeshPacket.fromBytes(bytes);
-      logEvent('RX', 'PACKET_RECEIVED messageId=${packet.messageId}');
     } catch (e) {
+      logEvent('ERROR', 'Dropped undecodable packet: $e');
       return;
     }
+    logEvent('RX', 'PACKET_RECEIVED messageId=${packet.messageId}');
 
-    // 3. Deduplication Check
     if (isDuplicate(packet.messageId)) {
       _duplicatesIgnoredCount++;
       logEvent('MESH', 'DUPLICATE_IGNORED messageId=${packet.messageId}');
-      logEvent('ACK', 'ACK_SENT messageId=${packet.messageId}');
-      _sendAckResponse(packet.messageId);
+      await _sendAckResponse(packet.messageId);
       return;
     }
 
-    // 4. Accept New Packet
-    await _saveProcessedMessageId(packet.messageId);
-    logEvent('MESH', 'NEW_PACKET messageId=${packet.messageId}');
-
-    // Send ACK immediately
-    logEvent('ACK', 'ACK_SENT messageId=${packet.messageId}');
-    _sendAckResponse(packet.messageId);
-
-    // 5. Hop / TTL Limit Check
     if (packet.hopCount >= packet.maxHops) {
-      logEvent('ERROR', 'DROP_PACKET: Max hops exceeded for ${packet.messageId}');
+      logEvent('ERROR', 'DROP_PACKET max hops exceeded ${packet.messageId}');
       return;
     }
 
     final incremented = packet.incrementHop();
-    _receivedPackets.insert(0, incremented);
-    _packetStreamController.add(incremented);
-    updateDiagnostic(DiagnosticStage.packetReceived, true);
+    final gatewayPayload = incremented.payload.copyWith(
+      clientMessageId: incremented.messageId,
+    );
 
-    // 6. Gateway Uplink Check
-    logEvent('GATEWAY', 'INTERNET_AVAILABLE');
-    logEvent('GATEWAY', 'API_SUBMIT_START messageId=${incremented.messageId}');
-
+    var durable = false;
     try {
-      await _apiService.createSos(incremented.payload);
+      await _apiService.createSos(gatewayPayload);
       _deliveredCount++;
-      logEvent('GATEWAY', 'API_SUBMIT_SUCCESS messageId=${incremented.messageId} status=201');
-      logEvent('DELIVERY', 'BACKEND_CONFIRMED');
+      durable = true;
+      logEvent('GATEWAY', 'API_SUBMIT_SUCCESS messageId=${incremented.messageId}');
       updateDiagnostic(DiagnosticStage.backendDelivered, true);
     } catch (e) {
-      _relayedCount++;
-      logEvent('GATEWAY', 'API_SUBMIT_FAILED messageId=${incremented.messageId} error=$e');
-      logEvent('OUTBOX', 'Queued on receiver for future sync messageId=${incremented.messageId}');
-      await _outboxStorage.enqueue(
-        QueuedSos(
-          localId: incremented.messageId,
-          payload: incremented.payload,
-          queuedAt: DateTime.now().toUtc(),
-        ),
-      );
+      logEvent('GATEWAY', 'API_SUBMIT_FAILED, queueing locally: $e');
+      try {
+        await _outboxStorage.enqueue(
+          QueuedSos(
+            localId: incremented.messageId,
+            payload: gatewayPayload,
+            queuedAt: DateTime.now().toUtc(),
+            hopCount: incremented.hopCount,
+          ),
+        );
+        durable = true;
+        logEvent('OUTBOX', 'Queued on receiver messageId=${incremented.messageId}');
+      } catch (storageError) {
+        logEvent('ERROR', 'Outbox enqueue failed, not ACKing: $storageError');
+      }
     }
+
+    if (!durable) return;
+
+    await _saveProcessedMessageId(packet.messageId);
+    _receivedPackets.insert(0, incremented);
+    if (_receivedPackets.length > _maxReceivedPackets) {
+      _receivedPackets.removeRange(_maxReceivedPackets, _receivedPackets.length);
+    }
+    if (!_packetStreamController.isClosed) {
+      _packetStreamController.add(incremented);
+    }
+    updateDiagnostic(DiagnosticStage.packetReceived, true);
+    await _sendAckResponse(packet.messageId);
   }
 
-  void _sendAckResponse(String messageId) {
+  Future<void> _sendAckResponse(String messageId) async {
     final ack = MeshAck(
       messageId: messageId,
       responderDeviceId: 'GATEWAY_NODE',
       ackedAt: DateTime.now().toUtc(),
     );
-    if (_ackCompleters.containsKey(messageId) && !_ackCompleters[messageId]!.isCompleted) {
-      _ackCompleters[messageId]!.complete(ack);
+    try {
+      final sent = await _bleChannel.invokeMethod<bool>(
+        'sendAck',
+        {'bytes': ack.toBytes()},
+      );
+      logEvent('ACK', sent == true
+          ? 'ACK_SENT messageId=$messageId'
+          : 'ACK_SEND_FAILED messageId=$messageId (sender will retry)');
+    } on PlatformException catch (e) {
+      logEvent('ERROR', 'ACK send failed: ${e.message}');
+    } on MissingPluginException {
+      logEvent('ERROR', 'ACK send unavailable on this platform');
     }
   }
 
@@ -541,9 +680,12 @@ class MeshService {
   }
 
   void dispose() {
+    _disposed = true;
     _scanResultsSub?.cancel();
+    _bleEventSub?.cancel();
     _stalePeerCleanupTimer?.cancel();
     stopAdvertising();
+    _bleChannel.invokeMethod<bool>('stopGattServer').catchError((_) => false);
     _packetStreamController.close();
     _logStreamController.close();
     _diagnosticController.close();

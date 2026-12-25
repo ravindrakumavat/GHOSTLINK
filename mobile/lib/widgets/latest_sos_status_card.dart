@@ -43,6 +43,44 @@ class LatestSosStatusCard extends StatelessWidget {
   }
 
   Widget _buildContent(BuildContext context, SosProvider sosProvider) {
+    // Offline (or backend unreachable) with a queued SOS on this phone:
+    // show the sender's details from the local outbox instead of an
+    // error. This covers both the victim's own queued SOS and a
+    // relayed SOS this phone is carrying for someone else.
+    if ((sosProvider.outbox.isNotEmpty ||
+            sosProvider.lastReceivedSos != null) &&
+        (sosProvider.state == SosLoadState.error ||
+            sosProvider.latestSos == null)) {
+      final queued = sosProvider.lastReceivedSos ??
+          sosProvider.outbox.last.payload;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            queued.victimName,
+            style: Theme.of(context).textTheme.bodyLarge,
+          ),
+          const SizedBox(height: 6),
+          Text('Injury: ${queued.injuryType.apiValue}'),
+          Text('Victims: ${queued.victimCount}'),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: AppColors.warning.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              'QUEUED - waiting for connection or relay',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppColors.warning,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+        ],
+      );
+    }
     switch (sosProvider.state) {
       case SosLoadState.loading:
         return const Padding(

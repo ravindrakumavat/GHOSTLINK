@@ -23,15 +23,30 @@ README.md
 
 ## Run it
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload
+Windows (PowerShell), from this `backend/` folder:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The server starts at `http://127.0.0.1:8000`. `resqmesh.db` (SQLite) is
-created automatically on first startup — no manual migration step.
+`--host 0.0.0.0` is required for the phone to reach the backend over
+Wi-Fi; without it Uvicorn binds localhost only. Allow Python through
+Windows Firewall on the private network if prompted. The mobile app's
+base URL must use this PC's LAN IP (`ipconfig`), e.g.
+`http://192.168.1.5:8000/api`, settable via
+`--dart-define=GHOSTLINK_API_URL=...`.
+
+`resqmesh.db` (SQLite) is created automatically on first startup, and
+new columns are added to an existing database automatically.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest tests -q
+```
 
 - Swagger UI: http://127.0.0.1:8000/docs
 - OpenAPI JSON: http://127.0.0.1:8000/openapi.json

@@ -5,10 +5,16 @@ class AppConstants {
 
   static const String appName = 'GHOSTLINK';
 
-  /// Base URL for the ResQMesh AI backend, matching the frozen
-  /// OpenAPI contract's `/api` prefix. Change this single value to
-  /// point the app at a different backend environment.
-  static const String baseUrl = "http://10.201.125.24:8000/api";
+  /// Base URL for the GHOSTLINK backend, matching the OpenAPI
+  /// contract's `/api` prefix. Override at build/run time without
+  /// editing code, e.g.:
+  ///   flutter run --dart-define=GHOSTLINK_API_URL=http://192.168.1.5:8000/api
+  /// The default is the developer PC's LAN address for local testing;
+  /// update it when that address changes.
+  static const String baseUrl = String.fromEnvironment(
+    'GHOSTLINK_API_URL',
+    defaultValue: 'http://10.69.205.73:8000/api',
+  );
   static const Duration apiConnectTimeout = Duration(seconds: 10);
   static const Duration apiReceiveTimeout = Duration(seconds: 10);
   static const Duration apiSendTimeout = Duration(seconds: 10);

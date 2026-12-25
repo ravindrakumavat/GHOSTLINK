@@ -70,6 +70,15 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _recenterToCurrentLocation() async {
     try {
       final position = await LocationHelper.getCurrentLocation();
+      if (!mounted) return;
+      if (position == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Location unavailable. Enable GPS/location permission.'),
+          ),
+        );
+        return;
+      }
       _mapController.move(
         LatLng(position.latitude, position.longitude),
         15.0,
